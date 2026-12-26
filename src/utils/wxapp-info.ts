@@ -1,9 +1,97 @@
 import axios from 'axios';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { PackageInfoResult } from '@/typings';
 import { printLog } from '@/utils/common';
 import { readLocalFile } from '@/utils/fs-process';
+import { decryptWxapkg, needsDecryption } from '@/utils/decrypt-wxapkg';
+
+/** 可选的小程序信息在线接口 ( 需要 API Key, 注册地址: https://open.kainy.cn/register/ ), 未配置时不会发起任何请求 */
+const APP_INFO_API = 'https://open.kainy.cn/api/AppidQuery';
+const APP_INFO_API_KEY_ENV = 'KAINY_API_KEY';
+const APP_INFO_REQUEST_TIMEOUT = 10000;
+/** 过于通用、不能当作小程序名称的页面标题 */
+const GENERIC_APP_TITLES = new Set(['首页', '主页', 'home', '小程序', '微信', 'wechat', 'weixin']);
+/** 本地缓存文件, 用于重复扫描/离线时复用已经获取到的小程序信息 */
+const APP_INFO_CACHE_FILE = path.join(os.homedir(), '.wedecode', 'appinfo-cache.json');
+
+type AppInfoCache = Record<string, Partial<PackageInfoResult>>;
+
+let appInfoCache: AppInfoCache | null = null;
+let lastAppInfoError = '';
+let lastPrintedAppInfoError = '';
+
+function getAppInfoApiKey(): string {
+  return (process.env[APP_INFO_API_KEY_ENV] || '').trim();
+}
+
+function loadAppInfoCache(): AppInfoCache {
+  if (appInfoCache) return appInfoCache;
+  appInfoCache = {};
+  try {
+    const content = readLocalFile(APP_INFO_CACHE_FILE);
+    const data = content ? JSON.parse(content) : null;
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      appInfoCache = data;
+    }
+  } catch (error) {
+    appInfoCache = {};
+  }
+  return appInfoCache;
+}
+
+function saveAppInfoCache(appid: string, info: Partial<PackageInfoResult>): void {
+  const cache = loadAppInfoCache();
+  cache[appid] = info;
+  try {
+    fs.mkdirSync(path.dirname(APP_INFO_CACHE_FILE), { recursive: true });
+    fs.writeFileSync(APP_INFO_CACHE_FILE, JSON.stringify(cache, null, 2));
+  } catch (error) {
+    // 缓存写入失败不影响主流程
+  }
+}
+
+function parseAppInfoResponse(data: any, source: string): Partial<PackageInfoResult> {
+  if (!data || typeof data !== 'object') {
+    throw new Error(`${source} 返回的不是有效 JSON, 接口可能已下线或被拦截`);
+  }
+  if (data.error) {
+    throw new Error(`${source}: ${data.error}`);
+  }
+  // API返回格式: {code: 0, data: {nickname: "...", appid: "..."}}
+  if (data.code === 0 && data.data && data.data.nickname) {
+    return data.data;
+  }
+  throw new Error(`${source} 未返回小程序昵称`);
+}
+
+function extractRequestErrorMessage(error: any): string {
+  if (error && error.response) {
+    const data = error.response.data;
+    if (data && typeof data === 'object') {
+      if (data.error) return String(data.error);
+      if (data.message) return String(data.message);
+    }
+    if (typeof data === 'string' && /<!doctype|<html/i.test(data)) {
+      return `接口被拦截或已下线 (HTTP ${error.response.status})`;
+    }
+    return `HTTP ${error.response.status}`;
+  }
+  return (error && error.message) || '未知错误';
+}
+
+async function requestRemoteAppInfo(appid: string): Promise<Partial<PackageInfoResult>> {
+  const apiKey = getAppInfoApiKey();
+  const response = await axios.post(APP_INFO_API, { appid }, {
+    timeout: APP_INFO_REQUEST_TIMEOUT,
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+    },
+  });
+  return parseAppInfoResponse(response.data, 'open.kainy.cn');
+}
 
 /**
  * 小程序信息工具类
@@ -11,38 +99,108 @@ import { readLocalFile } from '@/utils/fs-process';
  */
 export class WxAppInfoUtils {
   /**
-   * 从远程API获取小程序信息
+   * 是否配置了在线查询所需的 API Key ( 未配置时不会发起任何在线请求 )
+   */
+  static hasApiKey(): boolean {
+    return !!getAppInfoApiKey();
+  }
+
+  /**
+   * 从 wxapkg 包内的 app-config.json 读取小程序标题 ( navigationBarTitleText )
+   * 仅依赖 appid 即可本地解密, 不请求任何在线接口
+   * @param packPath wxapkg 主包文件路径
+   * @param appid 小程序 appid ( 解密密钥由 appid 派生 )
+   * @returns 标题, 获取不到返回空字符串
+   */
+  static getAppTitleFromPackage(packPath: string, appid: string): string {
+    try {
+      if (!packPath || !appid || !fs.existsSync(packPath)) return '';
+      let buffer: Buffer = fs.readFileSync(packPath);
+      if (needsDecryption(buffer)) {
+        buffer = decryptWxapkg(appid, buffer);
+      }
+      // 校验 wxapkg 文件头 ( 0xBE ... 0xED )
+      if (buffer.length < 18 || buffer.readUInt8(0) !== 0xbe || buffer.readUInt8(13) !== 0xed) return '';
+      const indexInfoLength = buffer.readUInt32BE(5) + 18;
+      const fileCount = buffer.readUInt32BE(14);
+      if (indexInfoLength > buffer.length) return '';
+      const indexBuf = buffer.subarray(14, indexInfoLength);
+      let offset = 4;
+      let appConfigText = '';
+      for (let i = 0; i < fileCount; i++) {
+        if (offset + 4 > indexBuf.length) break;
+        const nameLen = indexBuf.readUInt32BE(offset);
+        offset += 4;
+        if (offset + nameLen + 8 > indexBuf.length) break;
+        const filePath = indexBuf.toString('utf8', offset, offset + nameLen);
+        offset += nameLen;
+        const fileOff = indexBuf.readUInt32BE(offset);
+        offset += 4;
+        const fileSize = indexBuf.readUInt32BE(offset);
+        offset += 4;
+        if (/(^|\/)app-config\.json$/.test(filePath)) {
+          if (fileOff + fileSize > buffer.length) return '';
+          appConfigText = buffer.toString('utf8', fileOff, fileOff + fileSize);
+          break;
+        }
+      }
+      if (!appConfigText) return '';
+      const appConfig = JSON.parse(appConfigText);
+      const normalizeTitle = (title: any): string => {
+        if (typeof title !== 'string') return '';
+        const trimmed = title.trim();
+        return trimmed && !GENERIC_APP_TITLES.has(trimmed.toLowerCase()) ? trimmed : '';
+      };
+      const globalTitle = normalizeTitle(appConfig?.global?.window?.navigationBarTitleText);
+      if (globalTitle) return globalTitle;
+      // 兜底: 入口页面的标题
+      const entryPagePath = String(appConfig?.entryPagePath || '');
+      const page = appConfig?.page || {};
+      const entryPage = page[entryPagePath] || page[entryPagePath.replace(/\.html$/, '')];
+      return normalizeTitle(entryPage?.window?.navigationBarTitleText);
+    } catch (error) {
+      return '';
+    }
+  }
+
+  /**
+   * 从远程API获取小程序信息 ( 优先读本地缓存, 失败返回空对象 )
+   * 仅在配置了 KAINY_API_KEY 时才会发起在线请求
    * @param appid 小程序的appid
    * @returns 小程序信息或空对象
    */
   static async getWxAppInfo(appid: string): Promise<Partial<PackageInfoResult>> {
+    const cachedInfo = loadAppInfoCache()[appid];
+    if (cachedInfo && cachedInfo.nickname) {
+      return cachedInfo;
+    }
+    if (!this.hasApiKey()) {
+      return {};
+    }
     try {
       printLog(`🔍 正在获取小程序信息: ${appid}`, { isEnd: true });
-      const response = await axios.post('https://kainy.cn/api/weapp/info/', {
-        appid: appid
-      }, {
-        timeout: 10000, // 10秒超时
-        headers: {
-          'Content-Type': 'application/json'
-        }
-      });
-
-      // API返回格式: {code: 0, data: {nickname: "...", appid: "..."}}
-      if (response.data && response.data.code === 0 && response.data.data && response.data.data.nickname) {
-        const appInfo = response.data.data;
-        printLog(`✅ 成功获取小程序信息: ${appInfo.nickname}`, { isEnd: true });
-        return appInfo;
-      } else {
-        printLog(`⚠️ 获取到的小程序信息为空或格式不正确`, { isEnd: true });
-        return {};
-      }
+      const appInfo = await requestRemoteAppInfo(appid);
+      saveAppInfoCache(appid, appInfo);
+      lastAppInfoError = '';
+      printLog(`✅ 成功获取小程序信息: ${appInfo.nickname}`, { isEnd: true });
+      return appInfo;
     } catch (error) {
-      printLog(`❌ 获取小程序信息失败: ${error.message}`, { isEnd: true });
-      if (error.response) {
-        printLog(`📄 API错误响应: ${JSON.stringify(error.response.data)}`, { isEnd: true });
+      const message = extractRequestErrorMessage(error);
+      lastAppInfoError = message;
+      // 批量扫描会并发查询多个 appid, 相同原因只提示一次, 避免刷屏
+      if (lastPrintedAppInfoError !== message) {
+        lastPrintedAppInfoError = message;
+        printLog(`❌ 获取小程序信息失败: ${message}`, { isEnd: true });
       }
       return {};
     }
+  }
+
+  /**
+   * 最近一次获取小程序信息失败的原因, 供交互提示使用
+   */
+  static getLastError(): string {
+    return lastAppInfoError;
   }
 
   /**

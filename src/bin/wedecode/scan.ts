@@ -57,7 +57,8 @@ function findWxMiniProgramPackDir(manualScanPath: string) {
         isAppId: isFoundWxId,
         appId: appId,
         path: isFoundWxId ? foundPath : appIdPath,
-        storagePath: path.dirname(_path)
+        storagePath: path.dirname(_path),
+        mainPackagePath: _path
       })
     })
   return foundPackageList
@@ -140,6 +141,23 @@ export async function startSacnPackagesProcess(manualScanPath?: string): Promise
         description: item.storagePath
       }
       const appId = item.appId
+      // 优先从包内 app-config.json 本地提取标题, 不依赖任何在线接口
+      const localName = WxAppInfoUtils.getAppTitleFromPackage(item.mainPackagePath, appId)
+      if (localName) {
+        return {
+          appName: localName,
+          updateDate: dateString,
+          description: '',
+        };
+      }
+      // 包内没有可用标题时, 仅当用户主动配置了 KAINY_API_KEY 才尝试在线查询
+      if (!WxAppInfoUtils.hasApiKey()) {
+        return {
+          appName: appId,
+          updateDate: dateString,
+          description: '',
+        };
+      }
       const { nickname, description } = await getWxAppInfo(appId);
       return {
         appName: nickname || appId,
@@ -153,6 +171,19 @@ export async function startSacnPackagesProcess(manualScanPath?: string): Promise
   const rows = await Promise.all(rowsPromiseList)
   if (rowsPromiseList.length) {
     clearScreen()
+    const unresolvedCount = rows.filter((row, index) => {
+      const item = sortedPackageList[index].item
+      return item.isAppId && row.appName === item.appId
+    }).length
+    if (unresolvedCount > 0) {
+      console.log(colors.yellow(`⚠️  ${unresolvedCount} 个小程序未能从包内解析出名称, 暂时显示为 appId`))
+      const reason = WxAppInfoUtils.getLastError()
+      if (reason) {
+        console.log(colors.yellow(`   原因: ${reason}`))
+      }
+      console.log(colors.yellow('   包内 app-config.json 没有可用的标题信息; 可选: 设置环境变量 KAINY_API_KEY 启用在线名称查询'))
+      console.log('')
+    }
     console.log('$ 选择一个包进行编译: ')
   }
   const result = await prompts.showScanPackTable({
