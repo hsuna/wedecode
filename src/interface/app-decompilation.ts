@@ -11,6 +11,7 @@ import { readLocalFile, saveLocalFile } from "@/utils/fs-process";
 import { appJsonExcludeKeys, cssBodyToPageReg, pluginDirRename } from "@/constant";
 import { getZ } from "@/utils/get-z";
 import { tryDecompileWxml } from "@/utils/decompile-wxml";
+import { extractSkylineTemplates, tryDecompileSkylineWxml } from "@/utils/decompile-skyline";
 import { AppCodeInfo, ExecuteAllGwxFunction, ModuleDefine, UnPackInfo, WxmlRenderFunction, WxsRefInfo } from "@/typings";
 import {
   arrayDeduplication,
@@ -28,6 +29,8 @@ import { JSDOM } from "jsdom";
 export class AppDecompilation extends BaseDecompilation {
   private codeInfo: AppCodeInfo
   private runtimeCodeCache: Partial<Record<'style' | 'gwx', string>> = {}
+  /** 已经通过 $gwx 反编译出 wxml 的文件路径集合, Skyline 模板反编译时避免覆盖 */
+  private gwxDecompiledWxmlPaths = new Set<string>()
   /**
    * 是否将第三方的远程插件转换变成本地离线使用
    * */
@@ -740,6 +743,7 @@ export class AppDecompilation extends BaseDecompilation {
     getZ(code, (z: Record<string, any[]>) => {
       const entrys = ALL_ENTRYS
       for (let wxmlPath in entrys) {
+        const normalizedWxmlPath = wxmlPath.replace(/^\/+/, '')
         let result = tryDecompileWxml(entrys[wxmlPath].f.toString(), z, ALL_DEFINES[wxmlPath], xPool)
         if (result) {
           /* 重定向图片相对链接 */
@@ -766,6 +770,7 @@ export class AppDecompilation extends BaseDecompilation {
             })
           }
           const wxmlFullPath = this.pathInfo.outputResolve(wxmlPath)
+          this.gwxDecompiledWxmlPaths.add(normalizedWxmlPath)
           saveLocalFile(wxmlFullPath, result, { force: true })  // 不管文件存在或者存在默认模板， 此时通过 z 反编译出来的文件便是 wxml, 直接保存覆盖 
           printLog(` Completed  (${result.length}) \t${colors.bold(colors.gray(wxmlPath))}`)
         }
@@ -773,6 +778,63 @@ export class AppDecompilation extends BaseDecompilation {
     })
     await sleep(200)
     printLog(` \u25B6 反编译所有 wxml 文件成功. \n`, { isStart: true })
+  }
+
+  /**
+   * 反编译 Skyline 模板 (glass-easel)
+   * Skyline 页面没有 $gwx 模板函数, 模板编译产物通过 __wxCodeSpace__.batchAddCompiledTemplate 注册,
+   * 这里从打包代码中提取模板函数并通过符号解释还原为 wxml
+   * */
+  private async decompileAppSkylineWXML() {
+    const sources: string[] = []
+    const collect = (code: string) => {
+      if (code && code.includes('batchAddCompiledTemplate')) sources.push(code)
+    }
+    collect(this.codeInfo.appService)
+    collect(this.codeInfo.appWxss)
+    collect(this.codeInfo.appServiceApp)
+    /* 分包 / 异步化 chunk 文件中的模板 */
+    try {
+      const packRoot = this.pathInfo.resolve('./')
+      for (const name of fs.readdirSync(packRoot)) {
+        if (!/\.appservice\.js$/.test(name)) continue
+        collect(readLocalFile(path.join(packRoot, name)))
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    if (!sources.length) return
+    /* 先收集所有模板模块, 供模板间共享映射表(G["route"])懒加载使用 */
+    const moduleMap = new Map<string, string>()
+    for (const code of sources) {
+      for (const item of extractSkylineTemplates(code)) {
+        const route = item.route.replace(/^\/+/, '')
+        if (!route || moduleMap.has(route)) continue
+        moduleMap.set(route, item.code)
+      }
+    }
+    if (!moduleMap.size) return
+    const sharedSources: Record<string, string> = {}
+    for (const [route, code] of moduleMap) sharedSources[route] = code
+    let count = 0
+    for (const [route, moduleCode] of moduleMap) {
+      const wxmlPath = `${route}.wxml`
+      if (this.gwxDecompiledWxmlPaths.has(wxmlPath)) continue
+      const outPath = this.pathInfo.outputResolve(wxmlPath)
+      if (fs.existsSync(outPath)) {
+        const oldContent = (readLocalFile(outPath) || '').trim()
+        /* 已存在且不是默认占位模板时跳过 */
+        if (oldContent && !/^<text>[^<]*<\/text>$/.test(oldContent)) continue
+      }
+      const result = tryDecompileSkylineWxml(moduleCode, sharedSources)
+      if (!result) continue
+      saveLocalFile(outPath, result, { force: true })
+      count++
+      printLog(` Completed  (${result.length}) \t${colors.bold(colors.gray(wxmlPath))}`)
+    }
+    if (count) {
+      printLog(` \u25B6 反编译 Skyline 模板成功, 共 ${count} 个文件. \n`, { isStart: true })
+    }
   }
 
   public async decompileAll(options: { usePx?: boolean } = {}) {
@@ -788,6 +850,7 @@ export class AppDecompilation extends BaseDecompilation {
       await this.decompileAppWXSSWithRpx() // 优先 rpx 单位解析 
     }
     await this.decompileAppWXML()
+    await this.decompileAppSkylineWXML()
     await this.decompileAppWXS()   // 解析 WXS 应该在解析完所有 WXML 之后运行 
     await this.decompileAppWorkers()
   }
