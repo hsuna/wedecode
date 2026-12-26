@@ -2,11 +2,10 @@ import fs from "node:fs";
 import { getPathResolveInfo, printLog } from "@/utils/common";
 import { AppMainPackageNames, isDev } from "@/bin/wedecode/enum";
 import { readLocalFile } from "@/utils/fs-process";
-import { WxAppInfoUtils } from "@/utils/wxapp-info";
 import { ProjectConfigUtils } from "@/utils/project-config";
 import { GameDecompilation } from "@/interface/game-decompilation";
 import { AppDecompilation } from "@/interface/app-decompilation";
-import { DecompilationControllerState, PackTypeMapping, PathResolveInfo, PackageInfoResult } from "@/typings/index";
+import { DecompilationControllerState, PackTypeMapping, PathResolveInfo } from "@/typings/index";
 import { UnpackWxapkg } from "@/interface/unpack-wxapkg";
 import { FileCleanerUtils } from "@/utils/file-cleaner";
 import { DefaultFilesGeneratorUtils } from "@/utils/default-files-generator";
@@ -22,7 +21,6 @@ class DecompilationController {
   public readonly workspaceId?: string
   public config: DecompilationControllerState
   public readonly pathInfo: PathResolveInfo
-  private firstPackInfo: any = null // 保存第一个包的信息，用于获取小程序信息
 
   constructor(inputPath: string, outputPath: string, workspaceId?: string) {
     if (!inputPath) {
@@ -51,11 +49,6 @@ class DecompilationController {
   private async singlePackMode(wxapkgPath: string, outputPath: string): Promise<void> {
     const packInfo = await UnpackWxapkg.unpackWxapkg(wxapkgPath, outputPath, this.config.wxid)
     
-    // 保存第一个包的信息，用于后续获取小程序信息
-    if (!this.firstPackInfo) {
-      this.firstPackInfo = packInfo
-    }
-    
     if (this.config.unpackOnly) return
     if (packInfo.appType === 'game') {
       // 小游戏
@@ -71,13 +64,6 @@ class DecompilationController {
     }
     printLog(`\n ✅  ${colors.bold(colors.green(PackTypeMapping[packInfo.packType] + '反编译结束!'))}`, { isEnd: true })
 
-  }
-
-  /**
-   * 尝试获取并更新小程序信息
-   */
-  private async tryGetAndUpdateAppInfo(packInfo: any): Promise<void> {
-    await WxAppInfoUtils.tryGetAndUpdateAppInfoFromPack(this.workspaceId, packInfo, 3000, this.config.wxid);
   }
 
   /**
@@ -141,11 +127,6 @@ class DecompilationController {
    * 收尾工作
    * */
   private async endingAllJob(): Promise<void> {
-    // 在解包模式下，也尝试获取小程序信息
-    if (this.firstPackInfo) {
-      await this.tryGetAndUpdateAppInfo(this.firstPackInfo)
-    }
-    
     if (this.config.unpackOnly) {
       printLog(` ✅  ${colors.bold(colors.green('解包流程结束!'))}`, { isEnd: true })
       return

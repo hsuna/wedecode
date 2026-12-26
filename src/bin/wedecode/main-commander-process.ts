@@ -1,5 +1,5 @@
 import {ScanPackagesResultInfo} from "@/typings/index";
-import {OperationModeEnum, StreamPathDefaultEnum} from "@/bin/wedecode/enum";
+import {OperationModeEnum, StreamPathDefaultEnum, YesOrNoEnum} from "@/bin/wedecode/enum";
 import {startSacnPackagesProcess} from "@/bin/wedecode/scan";
 import {checkExistsWithFilePath, startCacheQuestionProcess} from "@/bin/wedecode/common";
 import colors from "picocolors";
@@ -69,8 +69,12 @@ export async function startMainCommanderProcess(args: string[], argMap: Record<s
   if (argMap.openDir) {
     console.log('\n \u25B6 打开文件管理器: ', colors.yellow(path.resolve(config.outputPath)))
     openFileExplorer(config.outputPath, () => void 0)
-  }else {
+  } else {
     console.log('\n \u25B6 输出路径: ', colors.yellow(path.resolve(config.outputPath)))
+    const {showFileExplorer} = await prompts.showFileExplorer()
+    if (showFileExplorer === YesOrNoEnum.yes) {
+      openFileExplorer(config.outputPath, () => void 0)
+    }
   }
   await sleep(500)
   return true

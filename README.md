@@ -154,19 +154,11 @@ nodejs 版本最好使用 v18+
 
 ### 小程序名称解析
 
-扫描列表中的 `名字` 默认在本地获取，不依赖任何在线接口：
+扫描列表中的 `名字` 完全在本地获取，工具不会发起任何外网请求：
 
 1. 使用 appid 本地解密 wxapkg 主包，读取 `app-config.json` 中的 `global.window.navigationBarTitleText`（没有时取入口页面标题），作为小程序名称显示；
-2. 包内没有可用标题（例如小游戏、未设置标题、标题为「首页」等通用词）时会显示为 appid，并在表格上方给出提示。
-
-可选：如需联网补充查询小程序资料（简介等），可前往 [open.kainy.cn](https://open.kainy.cn/register/) 注册获取 API Key，设置环境变量后才会有在线请求，结果缓存在 `~/.wedecode/appinfo-cache.json`：
-
-```shell
-# mac / linux
-export KAINY_API_KEY=你的APIKey
-# windows (powershell)
-$env:KAINY_API_KEY="你的APIKey"
-```
+2. 小游戏包没有页面标题，会尝试读取包内 `project.private.config.json` 的 `projectname`（自动 URL 解码并过滤 `mygame20` 等默认工程名）作为名称兜底；
+3. 仍然拿不到名称（例如未设置标题、标题为「首页」等通用词、小游戏无 `projectname`）时会显示为 appid，并在表格上方给出提示。
 
 ### QA
 

@@ -1,6 +1,6 @@
 {
   "name": "wedecode",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "description": "微信小程序源代码还原工具, 线上代码安全审计",
   "bin": {
@@ -50,7 +50,6 @@
   "dependencies": {
     "@biggerstar/deepmerge": "^1.0.3",
     "@biggerstar/inquirer-selectable-table": "^1.0.12",
-    "axios": "^1.7.4",
     "cheerio": "1.0.0-rc.12",
     "commander": "^12.1.0",
     "cors": "^2.8.5",
@@ -67,7 +66,6 @@
     "open-file-explorer": "^1.0.2",
     "picocolors": "^1.0.1",
     "single-line-log": "^1.1.2",
-    "update-check": "^1.5.4",
     "vm2": "^3.9.19",
     "ws": "^8.18.3"
   },
